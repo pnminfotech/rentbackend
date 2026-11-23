@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const businessPhoneLoginChallengeSchema = new mongoose.Schema(
   {
     phone: { type: String, required: true, index: true },
+    purpose: { type: String, enum: ["credential_setup", "password_reset"], default: "credential_setup", index: true },
     codeHash: { type: String, required: true },
     codeExpiresAt: { type: Date, default: null },
     resendAvailableAt: { type: Date, default: null },

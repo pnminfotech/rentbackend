@@ -172,7 +172,7 @@ async function sendBusinessLoginOtp({ to, code }) {
     return { sent: true, provider: "development-screen", devCode: String(code) };
   }
 
-  const message = `Your ${process.env.SMS_BRAND_NAME || "EazyRent"} sign-in code is ${code}. It expires in 5 minutes. Do not share this code.`;
+  const message = `Your ${process.env.SMS_BRAND_NAME || "EazyRent"} verification code is ${code}. It expires in 5 minutes. Do not share this code.`;
   return sendSms({
     to,
     message,

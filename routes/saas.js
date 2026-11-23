@@ -2,6 +2,7 @@ const express = require("express");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
 
 const Organization = require("../models/Organization");
 const SystemUser = require("../models/SystemUser");
@@ -109,6 +110,8 @@ const phoneLoginVerifyIpLimit = createAuthRateLimit({ name: "phone-login-verify-
 const phoneLoginVerifyChallengeLimit = createAuthRateLimit({ name: "phone-login-verify-challenge", windowMs: 15 * 60 * 1000, max: 10, keyFromRequest: challengeIdentifier });
 const phoneLoginResendIpLimit = createAuthRateLimit({ name: "phone-login-resend-ip", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: requestIp, countSuccessfulRequests: true });
 const phoneLoginResendChallengeLimit = createAuthRateLimit({ name: "phone-login-resend-challenge", windowMs: 15 * 60 * 1000, max: 2, keyFromRequest: challengeIdentifier, countSuccessfulRequests: true });
+const credentialSetupIpLimit = createAuthRateLimit({ name: "credential-setup-ip", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: requestIp });
+const phonePasswordResetIpLimit = createAuthRateLimit({ name: "phone-password-reset-ip", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: requestIp });
 const loginPinVerifyIpLimit = createAuthRateLimit({ name: "login-pin-verify-ip", windowMs: 15 * 60 * 1000, max: 10, keyFromRequest: requestIp });
 const loginPinVerifyChallengeLimit = createAuthRateLimit({ name: "login-pin-verify-challenge", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: challengeIdentifier });
 const emailChangeStartIpLimit = createAuthRateLimit({ name: "superadmin-email-change-start-ip", windowMs: 60 * 60 * 1000, max: 5, keyFromRequest: requestIp, countSuccessfulRequests: true });
@@ -219,6 +222,10 @@ function hashPhoneLoginCode(challengeId, code) {
     .createHmac("sha256", getJwtSecret())
     .update(`${challengeId}:${code}`)
     .digest("hex");
+}
+
+function signPhoneCredentialToken(user, tokenType) {
+  return jwt.sign({ sub: String(user._id), phone: normalizeBusinessPhone(user.phone), tokenType }, getJwtSecret(), { expiresIn: "10m" });
 }
 
 async function findUsersByPhone(phone) {
@@ -375,13 +382,14 @@ async function startEmailLoginChallenge(req, res) {
   });
 }
 
-async function sendPhoneLoginCode(phone, challengeId) {
+async function sendPhoneLoginCode(phone, challengeId, purpose = "credential_setup") {
   const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
   const id = challengeId || new mongoose.Types.ObjectId();
   const now = new Date();
   const challenge = await BusinessPhoneLoginChallenge.create({
     _id: id,
     phone,
+    purpose,
     codeHash: hashPhoneLoginCode(id, code),
     codeExpiresAt: new Date(now.getTime() + 5 * 60 * 1000),
     resendAvailableAt: phoneLoginResendAvailableAt(phone, now),
@@ -792,9 +800,6 @@ router.post("/auth/login", loginIpLimit, loginAccountLimit, async (req, res) => 
       $or: [{ email: login }, { loginId: login }],
     }).select("+password");
     if (!user) return res.status(400).json({ message: "Invalid credentials" });
-    if (user.role === "system_admin") {
-      return res.status(410).json({ message: "Business accounts now sign in with a mobile OTP." });
-    }
 
     const ok = await user.comparePassword(password);
     if (!ok) return res.status(400).json({ message: "Invalid credentials" });
@@ -874,6 +879,8 @@ router.post("/auth/login/request-phone-code", phoneLoginRequestIpLimit, phoneLog
   try {
     const phone = normalizeBusinessPhone(req.body?.phone);
     if (!phone) return res.status(400).json({ message: "Enter a valid 10-digit mobile number." });
+    const purpose = String(req.body?.purpose || "credential_setup");
+    if (!["credential_setup", "password_reset"].includes(purpose)) return res.status(400).json({ message: "Invalid verification purpose." });
     const tenantMatches = await findTenantPhoneMatches(phone);
     if (tenantMatches.length) {
       return res.status(409).json({ message: "This mobile number is registered to a tenant and cannot be used for a system admin account." });
@@ -887,10 +894,22 @@ router.post("/auth/login/request-phone-code", phoneLoginRequestIpLimit, phoneLog
     if (matchingUsers.filter((user) => user.role === "system_admin").length > 1) {
       return res.status(409).json({ message: "This mobile number is linked to multiple accounts. Contact support." });
     }
+    const businessUser = matchingUsers.find((user) => user.role === "system_admin");
+    const hasLoginCredentials = Boolean(businessUser?.loginId && !String(businessUser.email || "").endsWith("@phone-login.invalid"));
+    if (purpose === "credential_setup" && hasLoginCredentials) return res.status(409).json({ message: "This account is already set up. Sign in with your email and password." });
+    if (purpose === "password_reset" && !hasLoginCredentials) {
+      return res.json({
+        challengeId: String(new mongoose.Types.ObjectId()),
+        phone: maskedPhone(phone),
+        expiresInMinutes: 5,
+        resendAvailableAt: new Date(Date.now() + 5 * 60 * 1000),
+      });
+    }
 
     const now = new Date();
     const activeChallenge = await BusinessPhoneLoginChallenge.findOne({
       phone,
+      purpose,
       usedAt: null,
       expiresAt: { $gt: now },
     }).sort({ createdAt: -1 });
@@ -907,10 +926,10 @@ router.post("/auth/login/request-phone-code", phoneLoginRequestIpLimit, phoneLog
     }
 
     await BusinessPhoneLoginChallenge.updateMany(
-      { phone, usedAt: null },
+      { phone, purpose, usedAt: null },
       { $set: { usedAt: now } }
     );
-    const { challenge, code } = await sendPhoneLoginCode(phone);
+    const { challenge, code } = await sendPhoneLoginCode(phone, undefined, purpose);
     let delivery;
     try {
       delivery = await sendBusinessLoginOtp({ to: phone, code });
@@ -1008,6 +1027,15 @@ router.post("/auth/login/verify-phone-code", phoneLoginVerifyIpLimit, phoneLogin
     if (!consumed) return res.status(400).json({ message: "Sign-in request expired. Please start again." });
     verifiedPhone = normalizeBusinessPhone(consumed.phone);
 
+    if (consumed.purpose === "password_reset") {
+      const resetUsers = (await findUsersByPhone(consumed.phone)).filter((candidate) => candidate.role === "system_admin" && candidate.loginId);
+      if (resetUsers.length !== 1) return res.status(400).json({ message: "The OTP is invalid or expired. Request a new code and try again." });
+      await PasswordResetToken.updateMany({ userId: resetUsers[0]._id, usedAt: null }, { $set: { usedAt: new Date() } });
+      const resetToken = crypto.randomBytes(32).toString("hex");
+      await PasswordResetToken.create({ userId: resetUsers[0]._id, tokenHash: hashResetToken(resetToken), expiresAt: new Date(Date.now() + 10 * 60 * 1000), requestedFromIp: req.ip || "", userAgent: req.get("User-Agent") || "" });
+      return res.json({ requiresPasswordReset: true, resetToken, phone: maskedPhone(verifiedPhone) });
+    }
+
     const tenantMatches = await findTenantPhoneMatches(consumed.phone);
     if (tenantMatches.length) {
       return res.status(409).json({ message: "This mobile number is registered to a tenant and cannot be used for a system admin account." });
@@ -1025,6 +1053,9 @@ router.post("/auth/login/verify-phone-code", phoneLoginVerifyIpLimit, phoneLogin
     let user = businessUsers[0];
     let organization;
     if (user?.status === "suspended") return res.status(403).json({ message: "Account suspended." });
+    if (user?.loginId && !String(user.email || "").endsWith("@phone-login.invalid")) {
+      return res.status(409).json({ message: "This account is already set up. Sign in with your email and password." });
+    }
     if (!user) {
       const created = await createPhoneTrialAccount(consumed.phone);
       user = created.user;
@@ -1036,15 +1067,10 @@ router.post("/auth/login/verify-phone-code", phoneLoginVerifyIpLimit, phoneLogin
       if (!organization) return res.status(403).json({ message: "Organization account not found. Contact support." });
     }
 
-    const now = new Date();
-    user.lastLoginAt = now;
-    if (String(req.get("X-Platform") || "web").toLowerCase() !== "mobile") user.lastWebActivityAt = now;
-    await user.save();
-
     return res.json({
-      token: signSystemToken(user, req.get("X-Platform")),
-      user: publicUser(user),
-      organization,
+      requiresCredentialSetup: true,
+      setupToken: signPhoneCredentialToken(user, "phone_credential_setup"),
+      phone: maskedPhone(verifiedPhone),
     });
   } catch (error) {
     if (error?.http === 409 || error?.code === "PHONE_IDENTITY_CONFLICT") {
@@ -1073,10 +1099,7 @@ router.post("/auth/login/verify-phone-code", phoneLoginVerifyIpLimit, phoneLogin
           const user = existingUsers[0];
           const organization = user.organizationId ? await Organization.findById(user.organizationId) : null;
           if (organization) {
-            user.lastLoginAt = new Date();
-            if (String(req.get("X-Platform") || "web").toLowerCase() !== "mobile") user.lastWebActivityAt = new Date();
-            await user.save();
-            return res.json({ token: signSystemToken(user, req.get("X-Platform")), user: publicUser(user), organization });
+            return res.json({ requiresCredentialSetup: true, setupToken: signPhoneCredentialToken(user, "phone_credential_setup"), phone: maskedPhone(verifiedPhone) });
           }
         }
       }
@@ -1084,6 +1107,70 @@ router.post("/auth/login/verify-phone-code", phoneLoginVerifyIpLimit, phoneLogin
     }
     console.error("phone login verification error:", error?.message || error);
     return res.status(500).json({ message: "Unable to verify the OTP. Please try again." });
+  }
+});
+
+router.post("/auth/login/setup-credentials", credentialSetupIpLimit, async (req, res) => {
+  try {
+    const setupToken = String(req.body?.setupToken || "").trim();
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+    if (!setupToken || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: "Enter a valid email address." });
+    if (password.length < 8) return res.status(400).json({ message: "Password must be at least 8 characters." });
+
+    const proof = jwt.verify(setupToken, getJwtSecret());
+    if (proof.tokenType !== "phone_credential_setup" || !mongoose.Types.ObjectId.isValid(proof.sub)) return res.status(401).json({ message: "The verification session expired. Please verify your mobile number again." });
+    const user = await SystemUser.findById(proof.sub).select("+password");
+    if (!user || user.role !== "system_admin" || normalizeBusinessPhone(user.phone) !== proof.phone) return res.status(401).json({ message: "The verification session is invalid. Please start again." });
+    if (user.status === "suspended") return res.status(403).json({ message: "Account suspended." });
+    if (user.loginId && !String(user.email || "").endsWith("@phone-login.invalid")) return res.status(409).json({ message: "Login credentials are already set for this account. Please sign in." });
+
+    const duplicate = await SystemUser.findOne({ $or: [{ email }, { loginId: email }] }).select("_id");
+    if (duplicate && String(duplicate._id) !== String(user._id)) return res.status(409).json({ message: "An account already uses this email address." });
+    const organization = user.organizationId ? await Organization.findById(user.organizationId) : null;
+    if (!organization) return res.status(403).json({ message: "Organization account not found. Contact support." });
+    user.email = email;
+    user.loginId = email;
+    user.password = password;
+    user.lastLoginAt = new Date();
+    user.lastWebActivityAt = String(req.get("X-Platform") || "web").toLowerCase() === "mobile" ? null : user.lastLoginAt;
+    user.sessionVersion = Number(user.sessionVersion || 0) + 1;
+    await user.save();
+    await PasswordResetToken.updateMany({ userId: user._id, usedAt: null }, { $set: { usedAt: new Date() } });
+    return res.status(200).json({ token: signSystemToken(user, req.get("X-Platform")), user: publicUser(user), organization });
+  } catch (error) {
+    if (error?.name === "TokenExpiredError" || error?.name === "JsonWebTokenError") return res.status(401).json({ message: "The verification session expired. Please verify your mobile number again." });
+    if (error?.code === 11000) return res.status(409).json({ message: "An account already uses this email address." });
+    console.error("phone credential setup error:", error?.message || error);
+    return res.status(500).json({ message: "Unable to set up sign-in credentials. Please try again." });
+  }
+});
+
+router.post("/auth/password/reset-by-phone", phonePasswordResetIpLimit, async (req, res) => {
+  try {
+    const resetToken = String(req.body?.resetToken || "").trim();
+    const password = String(req.body?.password || "");
+    if (!resetToken || password.length < 8) return res.status(400).json({ message: "Enter a password with at least 8 characters." });
+    const resetSession = await PasswordResetToken.findOneAndUpdate(
+      { tokenHash: hashResetToken(resetToken), usedAt: null, expiresAt: { $gt: new Date() } },
+      { $set: { usedAt: new Date() } },
+      { new: true }
+    );
+    if (!resetSession) return res.status(401).json({ message: "The reset session expired. Request a new OTP." });
+    const user = await SystemUser.findById(resetSession.userId).select("+password");
+    if (!user || user.role !== "system_admin" || !user.loginId) return res.status(401).json({ message: "The reset session is invalid. Request a new OTP." });
+    user.password = password;
+    user.sessionVersion = Number(user.sessionVersion || 0) + 1;
+    await user.save();
+    await Promise.all([
+      PasswordResetToken.updateMany({ userId: user._id, usedAt: null }, { $set: { usedAt: new Date() } }),
+      LoginEmailChallenge.updateMany({ userId: user._id, usedAt: null }, { $set: { usedAt: new Date() } }),
+      BusinessPhoneLoginChallenge.updateMany({ phone: normalizeBusinessPhone(user.phone), usedAt: null }, { $set: { usedAt: new Date() } }),
+    ]);
+    return res.json({ ok: true, message: "Password reset successfully. Sign in with your email and new password." });
+  } catch (error) {
+    console.error("phone password reset error:", error?.message || error);
+    return res.status(500).json({ message: "Unable to reset the password. Please try again." });
   }
 });
 
@@ -1582,7 +1669,7 @@ router.post("/auth/forgot-password", recoveryIpLimit, recoveryAccountLimit, asyn
     }
 
     const user = await SystemUser.findOne({ email });
-    if (!user) {
+    if (!user || user.role === "system_admin") {
       return res.json({ ok: true, message: genericMessage });
     }
 
@@ -1650,7 +1737,7 @@ router.post("/auth/reset-password", resetIpLimit, resetTokenLimit, async (req, r
     }
 
     const user = await SystemUser.findById(tokenDoc.userId).select("+password");
-    if (!user) {
+    if (!user || user.role === "system_admin") {
       return res.status(400).json({ message: "Reset link is invalid or expired" });
     }
 
