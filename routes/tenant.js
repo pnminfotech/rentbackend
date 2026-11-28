@@ -281,6 +281,7 @@ const Room = require('../models/Room');
 const Organization = require('../models/Organization');
 const OtpSession = require('../models/OtpSession');
 const authTenant = require('../middleware/tenantAuth');
+const Grievance = require('../models/Grievance');
 const Payment = require('../models/Payment');
 const multer = require('multer');
 const sharp = require('sharp');
@@ -733,6 +734,44 @@ router.post('/auth/verify', tenantOtpVerifyIpLimit, tenantOtpVerifyChallengeLimi
 /* ME                                                                  */
 /* ------------------------------------------------------------------ */
 router.get('/me', authTenant, async (req, res) => res.json(req.tenant));
+
+router.get('/grievances', authTenant, async (req, res) => {
+  try {
+    const rows = await Grievance.find({ tenantId: req.tenant._id }).sort({ createdAt: -1 }).lean();
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ message: 'Unable to load grievances.' });
+  }
+});
+
+router.post('/grievances', authTenant, async (req, res) => {
+  try {
+    const category = String(req.body?.category || '').trim().toLowerCase();
+    const subject = String(req.body?.subject || '').trim();
+    const description = String(req.body?.description || '').trim();
+    if (!['maintenance', 'billing', 'safety', 'facility', 'other'].includes(category)) {
+      return res.status(400).json({ message: 'Select a valid grievance category.' });
+    }
+    if (subject.length < 3 || subject.length > 120) return res.status(400).json({ message: 'Subject must be between 3 and 120 characters.' });
+    if (description.length < 10 || description.length > 3000) return res.status(400).json({ message: 'Description must be between 10 and 3000 characters.' });
+    if (!req.tenant.organizationId) return res.status(400).json({ message: 'Your tenant account is not linked to an organization.' });
+
+    const grievance = await Grievance.create({
+      organizationId: req.tenant.organizationId,
+      tenantId: req.tenant._id,
+      tenantName: req.tenant.name || 'Tenant',
+      tenantPhone: String(req.tenant.phoneNo || ''),
+      propertyType: req.tenant.propertyType || 'bed',
+      category,
+      subject,
+      description,
+    });
+    res.status(201).json(grievance);
+  } catch (error) {
+    console.error('Tenant grievance submission failed:', error?.message || error);
+    res.status(500).json({ message: 'Unable to submit grievance.' });
+  }
+});
 
 /* ------------------------------------------------------------------ */
 /* PROFILE                                                             */

@@ -88,10 +88,20 @@ async function getUnitHistory(req, room, bedNo = "") {
     for (const tenant of list) {
       if (!legacyMatchesUnit(tenant, room, targetBed)) continue;
       const tenantId = String(tenant.originalFormId || tenant._id);
-      const alreadyRecorded = filteredStays.some((stay) => String(stay.tenantId) === tenantId &&
-        (archivedRecord ? Boolean(stay.endedAt) : !stay.endedAt));
-      if (alreadyRecorded) continue;
       const leaveDate = tenant.leaveDate ? new Date(tenant.leaveDate) : null;
+      const leaveIsDue = leaveDate && !Number.isNaN(leaveDate.getTime()) && leaveDate <= now;
+      const alreadyRecorded = filteredStays.some((stay) => {
+        if (String(stay.tenantId) !== tenantId) return false;
+        if (archivedRecord) return Boolean(stay.endedAt);
+        if (!leaveIsDue) return !stay.endedAt;
+        const recordedEnd = stay.endedAt ? new Date(stay.endedAt) : null;
+        return recordedEnd && !Number.isNaN(recordedEnd.getTime()) &&
+          recordedEnd.toISOString().slice(0, 10) === leaveDate.toISOString().slice(0, 10) &&
+          same(stay.roomNo, tenant.roomNo) && same(stay.bedNo, tenant.bedNo) &&
+          same(stay.category, tenant.category) && same(stay.floorNo, tenant.floorNo) &&
+          same(stay.wingName, tenant.wingName);
+      });
+      if (alreadyRecorded) continue;
       records.push({
         tenantId, unitId: String(room._id), propertyType: room.propertyType,
         category: room.category, wingName: room.wingName, floorNo: room.floorNo,

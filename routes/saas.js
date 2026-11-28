@@ -14,6 +14,7 @@ const PasswordResetToken = require("../models/PasswordResetToken");
 const LoginEmailChallenge = require("../models/LoginEmailChallenge");
 const BusinessPhoneLoginChallenge = require("../models/BusinessPhoneLoginChallenge");
 const SuperadminEmailChange = require("../models/SuperadminEmailChange");
+const SystemAdminPhoneChange = require("../models/SystemAdminPhoneChange");
 const Room = require("../models/Room");
 const Form = require("../models/formModels");
 const Payment = require("../models/Payment");
@@ -67,7 +68,7 @@ const {
   sendSuperadminEmailChangedNotice,
 } = require("../services/emailService");
 const { sendBusinessLoginOtp } = require("../services/smsService");
-const { findTenantPhoneMatches } = require("../utils/phoneIdentity");
+const { findTenantPhoneMatches, assertSystemAdminPhoneAvailable } = require("../utils/phoneIdentity");
 const {
   notifyOrganization,
   notifySuperadmins,
@@ -120,6 +121,10 @@ const emailChangeVerifyIpLimit = createAuthRateLimit({ name: "superadmin-email-c
 const emailChangeVerifyChallengeLimit = createAuthRateLimit({ name: "superadmin-email-change-verify-challenge", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: challengeIdentifier });
 const emailChangeResendIpLimit = createAuthRateLimit({ name: "superadmin-email-change-resend-ip", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: requestIp, countSuccessfulRequests: true });
 const emailChangeResendChallengeLimit = createAuthRateLimit({ name: "superadmin-email-change-resend-challenge", windowMs: 15 * 60 * 1000, max: 2, keyFromRequest: challengeIdentifier, countSuccessfulRequests: true });
+const phoneChangeRequestIpLimit = createAuthRateLimit({ name: "system-admin-phone-change-request-ip", windowMs: 60 * 60 * 1000, max: 5, keyFromRequest: requestIp, countSuccessfulRequests: true });
+const phoneChangeRequestAccountLimit = createAuthRateLimit({ name: "system-admin-phone-change-request-account", windowMs: 60 * 60 * 1000, max: 3, keyFromRequest: (req) => String(req.systemUser?._id || ""), countSuccessfulRequests: true });
+const phoneChangeVerifyIpLimit = createAuthRateLimit({ name: "system-admin-phone-change-verify-ip", windowMs: 15 * 60 * 1000, max: 10, keyFromRequest: requestIp });
+const phoneChangeVerifyChallengeLimit = createAuthRateLimit({ name: "system-admin-phone-change-verify-challenge", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: challengeIdentifier });
 const recoveryIpLimit = createAuthRateLimit({ name: "recovery-ip", windowMs: 60 * 60 * 1000, max: 5, keyFromRequest: requestIp, countSuccessfulRequests: true });
 const recoveryAccountLimit = createAuthRateLimit({ name: "recovery-account", windowMs: 60 * 60 * 1000, max: 2, keyFromRequest: accountIdentifier, countSuccessfulRequests: true });
 const resetIpLimit = createAuthRateLimit({ name: "reset-ip", windowMs: 15 * 60 * 1000, max: 5, keyFromRequest: requestIp });
@@ -1807,6 +1812,158 @@ router.put("/app/profile", requireSystemAuth, requireRole("system_admin"), async
     return res.status(500).json({ message: "Unable to update your business profile." });
   }
 });
+
+router.post(
+  "/admin/security/phone-change/request",
+  requireSystemAuth,
+  requireRole("system_admin"),
+  phoneChangeRequestIpLimit,
+  phoneChangeRequestAccountLimit,
+  async (req, res) => {
+    try {
+      const newPhone = normalizeBusinessPhone(req.body?.newPhone);
+      const password = String(req.body?.password || "");
+      if (!newPhone) return res.status(400).json({ message: "Enter a valid 10-digit mobile number." });
+      if (!password) return res.status(400).json({ message: "Enter your current password to continue." });
+
+      const user = await SystemUser.findById(req.systemUser._id).select("+password");
+      if (!user || !(await user.comparePassword(password))) {
+        return res.status(403).json({ message: "Current password is incorrect." });
+      }
+      if (normalizeBusinessPhone(user.phone) === newPhone) {
+        return res.status(400).json({ message: "This is already your current mobile number." });
+      }
+      try {
+        await assertSystemAdminPhoneAvailable(newPhone, { excludeSystemUserId: user._id });
+      } catch (error) {
+        if (error?.http === 409) return res.status(409).json({ message: error.message });
+        throw error;
+      }
+
+      const now = new Date();
+      await SystemAdminPhoneChange.updateMany(
+        { userId: user._id, usedAt: null },
+        { $set: { usedAt: now } }
+      );
+      const challengeId = new mongoose.Types.ObjectId();
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+      const challenge = await SystemAdminPhoneChange.create({
+        _id: challengeId,
+        userId: user._id,
+        sessionVersion: Number(user.sessionVersion || 0),
+        currentPhone: normalizeBusinessPhone(user.phone),
+        newPhone,
+        codeHash: hashPhoneLoginCode(challengeId, code),
+        expiresAt: new Date(now.getTime() + 10 * 60 * 1000),
+      });
+
+      let delivery;
+      try {
+        delivery = await sendBusinessLoginOtp({ to: newPhone, code });
+      } catch (error) {
+        await SystemAdminPhoneChange.updateOne({ _id: challenge._id, usedAt: null }, { $set: { usedAt: new Date() } });
+        console.error("system admin phone change OTP delivery failed:", error?.message || error);
+        return res.status(503).json({ message: "Unable to send a verification code. Please try again later." });
+      }
+      if (!delivery?.sent) {
+        await SystemAdminPhoneChange.updateOne({ _id: challenge._id, usedAt: null }, { $set: { usedAt: new Date() } });
+        return res.status(503).json({ message: "SMS delivery is not configured. Please contact support." });
+      }
+
+      return res.json({
+        challengeId: String(challenge._id),
+        phone: maskedPhone(newPhone),
+        expiresInMinutes: 10,
+        ...(delivery.devCode ? { devCode: delivery.devCode } : {}),
+      });
+    } catch (error) {
+      console.error("system admin phone change request error:", error?.message || error);
+      return res.status(500).json({ message: "Unable to start the mobile number change. Please try again." });
+    }
+  }
+);
+
+router.post(
+  "/admin/security/phone-change/verify",
+  requireSystemAuth,
+  requireRole("system_admin"),
+  phoneChangeVerifyIpLimit,
+  phoneChangeVerifyChallengeLimit,
+  async (req, res) => {
+    try {
+      const challengeId = String(req.body?.challengeId || "").trim();
+      const code = String(req.body?.code || "").trim();
+      if (!mongoose.Types.ObjectId.isValid(challengeId) || !/^\d{6}$/.test(code)) {
+        return res.status(400).json({ message: "The code is invalid or expired. Request a new code and try again." });
+      }
+
+      const now = new Date();
+      const challenge = await SystemAdminPhoneChange.findOne({
+        _id: challengeId,
+        userId: req.systemUser._id,
+        usedAt: null,
+        expiresAt: { $gt: now },
+        attempts: { $lt: 5 },
+      });
+      if (!challenge || Number(req.systemUser.sessionVersion || 0) !== Number(challenge.sessionVersion)) {
+        return res.status(400).json({ message: "The code is invalid or expired. Start the mobile number change again." });
+      }
+
+      const expectedHash = hashPhoneLoginCode(challenge._id, code);
+      const matches = crypto.timingSafeEqual(Buffer.from(challenge.codeHash, "hex"), Buffer.from(expectedHash, "hex"));
+      if (!matches) {
+        const updated = await SystemAdminPhoneChange.findOneAndUpdate(
+          { _id: challenge._id, userId: req.systemUser._id, usedAt: null, expiresAt: { $gt: now }, attempts: { $lt: 5 } },
+          { $inc: { attempts: 1 } },
+          { new: true }
+        );
+        return res.status(updated?.attempts >= 5 ? 429 : 400).json({
+          message: updated?.attempts >= 5 ? "Too many incorrect codes. Start the mobile number change again." : "The code is incorrect. Check it and try again.",
+        });
+      }
+
+      const consumed = await SystemAdminPhoneChange.findOneAndUpdate(
+        { _id: challenge._id, userId: req.systemUser._id, codeHash: expectedHash, usedAt: null, expiresAt: { $gt: now }, attempts: { $lt: 5 } },
+        { $set: { usedAt: now }, $inc: { attempts: 1 } },
+        { new: true }
+      );
+      if (!consumed) return res.status(400).json({ message: "The code is invalid or expired. Start again." });
+
+      const user = await SystemUser.findOne({
+        _id: req.systemUser._id,
+        role: "system_admin",
+        sessionVersion: consumed.sessionVersion,
+        phone: { $in: businessPhoneVariants(consumed.currentPhone) },
+      });
+      if (!user) return res.status(409).json({ message: "Your account changed during this request. Sign in again and retry." });
+
+      user.phone = consumed.newPhone;
+      user.sessionVersion = Number(user.sessionVersion || 0) + 1;
+      await user.save();
+      if (user.organizationId) {
+        await Organization.updateOne({ _id: user.organizationId }, { $set: { phone: consumed.newPhone } });
+      }
+      await Promise.all([
+        BusinessPhoneLoginChallenge.updateMany({ phone: consumed.currentPhone, usedAt: null }, { $set: { usedAt: now } }),
+        SystemAdminPhoneChange.updateMany({ userId: user._id, _id: { $ne: challenge._id }, usedAt: null }, { $set: { usedAt: now } }),
+      ]);
+
+      return res.json({
+        ok: true,
+        token: signSystemToken(user, req.get("X-Platform")),
+        user: publicUser(user),
+        phone: consumed.newPhone,
+        message: "Mobile number updated successfully.",
+      });
+    } catch (error) {
+      if (error?.http === 409 || error?.code === "PHONE_IDENTITY_CONFLICT" || error?.code === 11000) {
+        return res.status(409).json({ message: error.message || "This mobile number is already in use." });
+      }
+      console.error("system admin phone change verification error:", error?.message || error);
+      return res.status(500).json({ message: "Unable to verify the code. Please try again." });
+    }
+  }
+);
 
 router.use("/app/owner-documents", requireSystemAuth, requireRole("system_admin"), requireActiveOrganization, require("./ownerDocuments"));
 

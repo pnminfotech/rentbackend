@@ -120,6 +120,35 @@ test("unit history combines recorded stays with matching older tenants", async (
   }
 });
 
+test("unit history does not duplicate a left tenant's recorded final stay", async () => {
+  const originals = { stayFind: UnitStay.find, formFind: Form.find, archiveFind: Archive.find };
+  const roomId = new mongoose.Types.ObjectId();
+  const tenantId = new mongoose.Types.ObjectId();
+  const room = { _id: roomId, propertyType: "bed", category: "MUTAKE HOSTEL", wingName: "", floorNo: "4", roomNo: "402" };
+  const tenant = { _id: tenantId, srNo: 167, propertyType: "bed", roomId: String(roomId),
+    category: room.category, wingName: "", floorNo: "4", roomNo: "402", bedNo: "2",
+    name: "Former", joiningDate: new Date("2025-01-01"), leaveDate: "2025-02-01" };
+  const recorded = { _id: new mongoose.Types.ObjectId(), tenantId, unitId: String(roomId),
+    propertyType: "bed", category: room.category, wingName: "", floorNo: "4", roomNo: "402", bedNo: "2",
+    tenantName: "Former", startedAt: new Date("2025-01-15"), endedAt: new Date("2025-02-01"), tenantDetails: {} };
+  const queryResult = (rows) => ({ select() { return this; }, collation() { return this; }, lean: async () => rows });
+  let stays = [recorded];
+  UnitStay.find = () => queryResult(stays);
+  Form.find = () => queryResult([tenant]);
+  Archive.find = () => queryResult([]);
+  try {
+    const withFinalStay = await getUnitHistory({}, room, "2");
+    assert.equal(withFinalStay.totalStays, 1);
+    assert.equal(withFinalStay.records[0].source, "recorded");
+
+    stays = [{ ...recorded, endedAt: new Date("2025-01-20") }];
+    const withoutFinalStay = await getUnitHistory({}, room, "2");
+    assert.equal(withoutFinalStay.totalStays, 2, "an earlier stay must not hide the final form record");
+  } finally {
+    UnitStay.find = originals.stayFind; Form.find = originals.formFind; Archive.find = originals.archiveFind;
+  }
+});
+
 test("saving an assigned tenant creates a unit stay", async () => {
   const originals = { insertOne: Form.collection.insertOne, findOne: UnitStay.findOne, create: UnitStay.create };
   const created = [];

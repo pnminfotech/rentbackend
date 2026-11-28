@@ -121,6 +121,7 @@ app.get("/api/health", (_req, res) =>
 // admin auth guard for every unmatched path, which otherwise intercepts public
 // tenant OTP requests (and tenant-authenticated dashboard requests) first.
 app.use("/api/tenant", tenantRoutes);
+app.use("/api/superadmin/grievances", require("./routes/grievanceAdminRoutes"));
 // Mount tenant leave endpoints before generic /api routers that install an
 // admin-auth fallback for routes they do not recognize.
 app.use("/api/tenant/leaves", leaveRoutes);
