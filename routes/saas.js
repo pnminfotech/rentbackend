@@ -804,10 +804,20 @@ router.post("/auth/login", loginIpLimit, loginAccountLimit, async (req, res) => 
     const user = await SystemUser.findOne({
       $or: [{ email: login }, { loginId: login }],
     }).select("+password");
-    if (!user) return res.status(400).json({ message: "Invalid credentials" });
+    if (!user) {
+      return res.status(404).json({
+        code: "ACCOUNT_NOT_FOUND",
+        message: "No account is registered with this email or username. Create an account using your mobile number and OTP.",
+      });
+    }
 
     const ok = await user.comparePassword(password);
-    if (!ok) return res.status(400).json({ message: "Invalid credentials" });
+    if (!ok) {
+      return res.status(400).json({
+        code: "INVALID_PASSWORD",
+        message: "The password is incorrect. Check it and try again, or use Forgot password.",
+      });
+    }
     if (user.status === "suspended") {
       return res.status(403).json({ message: "Account suspended" });
     }

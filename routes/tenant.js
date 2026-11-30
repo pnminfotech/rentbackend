@@ -282,6 +282,8 @@ const Organization = require('../models/Organization');
 const OtpSession = require('../models/OtpSession');
 const authTenant = require('../middleware/tenantAuth');
 const Grievance = require('../models/Grievance');
+const Notification = require('../models/Notification');
+const { notifyOrganization } = require('../services/notificationService');
 const Payment = require('../models/Payment');
 const multer = require('multer');
 const sharp = require('sharp');
@@ -314,6 +316,66 @@ const imageUpload = multer({
     callback(null, true);
   },
 });
+
+const GRIEVANCE_ATTACHMENT_TYPES = new Map([
+  ['image/jpeg', new Set(['.jpg', '.jpeg'])],
+  ['image/png', new Set(['.png'])],
+  ['image/webp', new Set(['.webp'])],
+  ['application/pdf', new Set(['.pdf'])],
+]);
+const grievanceAttachmentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024, files: 5 },
+  fileFilter: (_req, file, callback) => {
+    const mime = String(file.mimetype || '').toLowerCase();
+    const ext = path.extname(String(file.originalname || '')).toLowerCase();
+    if (!GRIEVANCE_ATTACHMENT_TYPES.get(mime)?.has(ext)) {
+      const error = new Error('Attachments must be JPG, PNG, WEBP, or PDF files.');
+      error.status = 400;
+      return callback(error);
+    }
+    callback(null, true);
+  },
+});
+
+function parseGrievanceAttachments(req, res, next) {
+  grievanceAttachmentUpload.array('attachments', 5)(req, res, (error) => {
+    if (!error) return next();
+    const message = error.code === 'LIMIT_FILE_SIZE'
+      ? 'Each attachment must be 10 KB or smaller.'
+      : error.code === 'LIMIT_FILE_COUNT'
+      ? 'You can upload up to 5 attachments.'
+      : error.message || 'Attachment upload failed.';
+    res.status(error.status || 400).json({ message });
+  });
+}
+
+async function uploadGrievanceAttachments(files = []) {
+  if (!files.length) return [];
+  const imagekit = getImageKit();
+  if (!imagekit) {
+    const error = new Error('File attachments are temporarily unavailable.');
+    error.status = 503;
+    throw error;
+  }
+  return Promise.all(files.map(async (file) => {
+    const safeName = String(file.originalname || 'attachment').replace(/[^\w.\-]/g, '_');
+    const uploaded = await imagekit.upload({
+      file: file.buffer,
+      fileName: `${Date.now()}_${safeName}`,
+      folder: '/rent-management-mobile-app/grievances',
+      useUniqueFileName: true,
+    });
+    return {
+      filename: file.originalname || safeName,
+      url: uploaded.url,
+      fileId: uploaded.fileId,
+      filePath: uploaded.filePath,
+      mimetype: file.mimetype || '',
+      size: file.size || file.buffer.length,
+    };
+  }));
+}
 
 function getImageKit() {
   if (!process.env.IMAGEKIT_PUBLIC_KEY || !process.env.IMAGEKIT_PRIVATE_KEY || !process.env.IMAGEKIT_URL_ENDPOINT) {
@@ -744,17 +806,69 @@ router.get('/grievances', authTenant, async (req, res) => {
   }
 });
 
-router.post('/grievances', authTenant, async (req, res) => {
+router.get('/notifications', authTenant, async (req, res) => {
+  try {
+    const rows = await Notification.find({
+      tenantId: req.tenant._id,
+      audience: 'tenant',
+      type: 'system',
+      'payload.kind': 'grievance_update',
+      read: { $ne: true },
+    }).sort({ createdAt: -1 }).limit(50).lean();
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ message: 'Unable to load notifications.' });
+  }
+});
+
+router.patch('/notifications/:id/read', authTenant, async (req, res) => {
+  try {
+    const notification = await Notification.findOneAndUpdate({
+      _id: req.params.id,
+      tenantId: req.tenant._id,
+      audience: 'tenant',
+      type: 'system',
+      'payload.kind': 'grievance_update',
+    }, { $set: { read: true, status: 'read' } }, { new: true });
+    if (!notification) return res.status(404).json({ message: 'Notification not found.' });
+    res.json(notification);
+  } catch (error) {
+    if (error.name === 'CastError') return res.status(404).json({ message: 'Notification not found.' });
+    res.status(500).json({ message: 'Unable to update notification.' });
+  }
+});
+
+router.patch('/notifications/read-all', authTenant, async (req, res) => {
+  try {
+    const result = await Notification.updateMany({
+      tenantId: req.tenant._id,
+      audience: 'tenant',
+      type: 'system',
+      'payload.kind': 'grievance_update',
+      read: { $ne: true },
+    }, { $set: { read: true, status: 'read' } });
+    res.json({ modifiedCount: result.modifiedCount || 0 });
+  } catch (error) {
+    res.status(500).json({ message: 'Unable to update notifications.' });
+  }
+});
+
+router.post('/grievances', authTenant, parseGrievanceAttachments, async (req, res) => {
   try {
     const category = String(req.body?.category || '').trim().toLowerCase();
     const subject = String(req.body?.subject || '').trim();
     const description = String(req.body?.description || '').trim();
+    const incidentDateText = String(req.body?.incidentDate || '').trim();
+    const incidentDate = incidentDateText ? new Date(incidentDateText) : null;
     if (!['maintenance', 'billing', 'safety', 'facility', 'other'].includes(category)) {
       return res.status(400).json({ message: 'Select a valid grievance category.' });
     }
     if (subject.length < 3 || subject.length > 120) return res.status(400).json({ message: 'Subject must be between 3 and 120 characters.' });
     if (description.length < 10 || description.length > 3000) return res.status(400).json({ message: 'Description must be between 10 and 3000 characters.' });
+    if (incidentDateText && Number.isNaN(incidentDate.getTime())) return res.status(400).json({ message: 'Enter a valid date for when this happened.' });
     if (!req.tenant.organizationId) return res.status(400).json({ message: 'Your tenant account is not linked to an organization.' });
+
+    const attachments = await uploadGrievanceAttachments(req.files || []);
 
     const grievance = await Grievance.create({
       organizationId: req.tenant.organizationId,
@@ -765,11 +879,39 @@ router.post('/grievances', authTenant, async (req, res) => {
       category,
       subject,
       description,
+      incidentDate,
+      attachments,
     });
+
+    try {
+      await notifyOrganization(String(req.tenant.organizationId), {
+        type: 'system',
+        entityType: 'tenant',
+        entityId: grievance._id,
+        actionType: 'tenant_grievance',
+        tenantId: req.tenant._id,
+        tenantName: req.tenant.name || 'Tenant',
+        roomNo: req.tenant.roomNo || '',
+        bedNo: req.tenant.bedNo || '',
+        title: 'New tenant grievance',
+        message: `${req.tenant.name || 'A tenant'} submitted “${subject}” (${category}).`,
+        actionUrl: '/grievances',
+        priority: 'high',
+        payload: {
+          kind: 'tenant_grievance',
+          grievanceId: String(grievance._id),
+          category,
+          subject,
+        },
+      });
+    } catch (notificationError) {
+      console.error('Tenant grievance notification failed:', notificationError?.message || notificationError);
+    }
+
     res.status(201).json(grievance);
   } catch (error) {
     console.error('Tenant grievance submission failed:', error?.message || error);
-    res.status(500).json({ message: 'Unable to submit grievance.' });
+    res.status(error.status || 500).json({ message: error.message || 'Unable to submit grievance.' });
   }
 });
 

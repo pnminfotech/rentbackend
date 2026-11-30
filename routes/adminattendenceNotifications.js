@@ -29,6 +29,27 @@ async function organizationTenantIds(req) {
     : Form.distinct("_id");
 }
 
+router.get("/notifications/grievances", async (req, res, next) => {
+  try {
+    if (!req.organizationId) {
+      return res.status(403).json({ message: "Organization access is required." });
+    }
+    const query = await scopedNotificationQuery(req, {
+      type: "system",
+      "payload.kind": "tenant_grievance",
+      read: { $ne: true },
+    });
+    const rows = await Notification.find(query)
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .populate("tenantId", "name roomNo bedNo phoneNo")
+      .lean();
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get("/notifications/attendance", async (req, res, next) => {
   try {
     const query = await scopedNotificationQuery(req, {
