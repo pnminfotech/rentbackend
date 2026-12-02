@@ -64,6 +64,8 @@ module.exports = async function authTenant(req, res, next) {
     if (!token) return res.status(401).json({ message: "Missing token" });
 
     const payload = jwt.verify(token, getTenantJwtSecret());
+    // OTP proof tokens are intentionally short-lived and must never authorize tenant API access.
+    if (payload.scope) return res.status(401).json({ message: "This verification token cannot access tenant services" });
 
     const tenantId =
       payload.sub || payload.tenantId || payload.userId || payload.id || payload._id;

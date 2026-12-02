@@ -273,10 +273,13 @@ const router = express.Router();
 const path = require('path');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const QRCode = require('qrcode');
 
 const Form = require('../models/formModels');
+const TenantCredential = require('../models/TenantCredential');
+const Notice = require('../models/Notice');
 const Room = require('../models/Room');
 const Organization = require('../models/Organization');
 const OtpSession = require('../models/OtpSession');
@@ -456,6 +459,18 @@ const tenantOtpVerifyChallengeLimit = createAuthRateLimit({
   max: 10,
   keyFromRequest: (req) => String(req.body?.otpId || challengeIdentifier(req)).trim(),
 });
+const tenantPasswordLoginIpLimit = createAuthRateLimit({
+  name: 'tenant-password-login-ip',
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFromRequest: requestIp,
+});
+const tenantNoticePreviewIpLimit = createAuthRateLimit({
+  name: 'tenant-notice-preview-ip',
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  keyFromRequest: requestIp,
+});
 
 const TENANT_OTP_CODE_TTL_MS = 5 * 60 * 1000;
 const TENANT_OTP_CHALLENGE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -465,6 +480,7 @@ const TENANT_OTP_MAX_RESENDS = 2;
 function publicTenantOtpState(challenge) {
   return {
     otpId: String(challenge._id),
+    purpose: challenge.purpose || 'tenant_login',
     codeExpiresAt: challenge.codeExpiresAt || challenge.expiresAt,
     resendAvailableAt: challenge.resendAvailableAt || challenge.codeExpiresAt || challenge.expiresAt,
     attempts: Number(challenge.attempts || 0),
@@ -490,6 +506,10 @@ router.get('/auth/ping', (req, res) => res.json({ ok: true, at: '/api/tenant/aut
 router.post('/auth/request-otp', tenantOtpRequestIpLimit, tenantOtpRequestPhoneLimit, async (req, res) => {
   try {
     const phoneNorm = normalizePhone(req.body?.phone);
+    const purpose = String(req.body?.purpose || 'credential_setup');
+    if (!['credential_setup', 'password_reset'].includes(purpose)) {
+      return res.status(400).json({ message: 'Choose a valid OTP action.' });
+    }
     if (!validTenantPhone(phoneNorm)) {
       return res.status(400).json({ message: 'Enter a valid 10-digit mobile number.' });
     }
@@ -514,10 +534,18 @@ router.post('/auth/request-otp', tenantOtpRequestIpLimit, tenantOtpRequestPhoneL
     };
     if (!tenant) return res.json(genericResponse);
 
+    const credentialExists = Boolean(await TenantCredential.exists({ tenantId: tenant._id }));
+    if (purpose === 'credential_setup' && credentialExists) {
+      return res.status(409).json({ message: 'Tenant sign-in is already set up. Sign in with your username and password.' });
+    }
+    if (purpose === 'password_reset' && !credentialExists) {
+      return res.status(409).json({ message: 'Set up tenant sign-in with mobile OTP before resetting a password.' });
+    }
+
     const now = new Date();
     const activeChallenge = await OtpSession.findOne({
       phone: phoneNorm,
-      purpose: 'tenant_login',
+      purpose,
       usedAt: null,
       expiresAt: { $gt: now },
     }).sort({ createdAt: -1 });
@@ -539,30 +567,32 @@ router.post('/auth/request-otp', tenantOtpRequestIpLimit, tenantOtpRequestPhoneL
       _id: otpId,
       phone: phoneNorm,
       codeHash: hashTenantOtp(otpId, phoneNorm, code),
-      purpose: 'tenant_login',
+      purpose,
       codeExpiresAt: new Date(now.getTime() + TENANT_OTP_CODE_TTL_MS),
       resendAvailableAt: new Date(now.getTime() + TENANT_OTP_CODE_TTL_MS),
       expiresAt: new Date(now.getTime() + TENANT_OTP_CHALLENGE_TTL_MS),
     });
 
     let delivery;
-    try {
-      delivery = await sendTenantLoginOtp({ tenant, code });
-    } catch (error) {
-      await OtpSession.deleteOne({ _id: challenge._id });
-      console.error('tenant OTP delivery failed:', error?.message || error);
-      return res.status(503).json({ message: 'Unable to send a verification code right now. Please try again later.' });
-    }
-
-    if (!delivery?.sent) {
-      if (process.env.NODE_ENV === 'production') {
+    if (process.env.NODE_ENV === 'production') {
+      try {
+        delivery = await sendTenantLoginOtp({ tenant, code });
+      } catch (error) {
+        await OtpSession.deleteOne({ _id: challenge._id });
+        console.error('tenant OTP delivery failed:', error?.message || error);
+        return res.status(503).json({ message: 'Unable to send a verification code right now. Please try again later.' });
+      }
+      if (!delivery?.sent) {
         await OtpSession.deleteOne({ _id: challenge._id });
         return res.status(503).json({ message: 'Tenant SMS verification is not configured. Please contact support.' });
       }
-      return res.json({ ...genericResponse, ...publicTenantOtpState(challenge), devCode: code });
     }
 
-    return res.json({ ...genericResponse, ...publicTenantOtpState(challenge) });
+    return res.json({
+      ...genericResponse,
+      ...publicTenantOtpState(challenge),
+      ...(process.env.NODE_ENV === 'production' ? {} : { devCode: code }),
+    });
   } catch (error) {
     console.error('tenant OTP request failed:', error?.message || error);
     return res.status(500).json({ message: 'Unable to request a verification code.' });
@@ -579,7 +609,7 @@ router.post('/auth/challenge/status', async (req, res) => {
     const challenge = await OtpSession.findOne({
       _id: otpId,
       phone,
-      purpose: 'tenant_login',
+      purpose: { $in: ['credential_setup', 'password_reset'] },
       usedAt: null,
       expiresAt: { $gt: new Date() },
     });
@@ -603,7 +633,7 @@ router.post('/auth/resend-otp', tenantOtpRequestIpLimit, tenantOtpRequestPhoneLi
     const challenge = await OtpSession.findOne({
       _id: otpId,
       phone,
-      purpose: 'tenant_login',
+      purpose: { $in: ['credential_setup', 'password_reset'] },
       usedAt: null,
       expiresAt: { $gt: now },
     });
@@ -649,22 +679,24 @@ router.post('/auth/resend-otp', tenantOtpRequestIpLimit, tenantOtpRequestPhoneLi
     await challenge.save();
 
     let delivery;
-    try {
-      delivery = await sendTenantLoginOtp({ tenant: tenants[0], code });
-    } catch (error) {
-      challenge.usedAt = new Date();
-      await challenge.save();
-      console.error('tenant OTP resend delivery failed:', error?.message || error);
-      return res.status(503).json({ message: 'Unable to resend the OTP right now. Please try again later.' });
-    }
-    if (!delivery?.sent && process.env.NODE_ENV === 'production') {
-      challenge.usedAt = new Date();
-      await challenge.save();
-      return res.status(503).json({ message: 'Tenant SMS verification is not configured. Please contact support.' });
+    if (process.env.NODE_ENV === 'production') {
+      try {
+        delivery = await sendTenantLoginOtp({ tenant: tenants[0], code });
+      } catch (error) {
+        challenge.usedAt = new Date();
+        await challenge.save();
+        console.error('tenant OTP resend delivery failed:', error?.message || error);
+        return res.status(503).json({ message: 'Unable to resend the OTP right now. Please try again later.' });
+      }
+      if (!delivery?.sent) {
+        challenge.usedAt = new Date();
+        await challenge.save();
+        return res.status(503).json({ message: 'Tenant SMS verification is not configured. Please contact support.' });
+      }
     }
     return res.json({
       ...publicTenantOtpState(challenge),
-      ...(delivery?.sent ? {} : { devCode: code }),
+      ...(process.env.NODE_ENV === 'production' ? {} : { devCode: code }),
     });
   } catch (error) {
     console.error('tenant OTP resend failed:', error?.message || error);
@@ -685,7 +717,7 @@ router.post('/auth/verify', tenantOtpVerifyIpLimit, tenantOtpVerifyChallengeLimi
     const challenge = await OtpSession.findOne({
       _id: otpId,
       phone: phoneNorm,
-      purpose: 'tenant_login',
+      purpose: { $in: ['credential_setup', 'password_reset'] },
       expiresAt: { $gt: now },
       usedAt: null,
       attempts: { $lt: TENANT_OTP_MAX_ATTEMPTS },
@@ -698,7 +730,7 @@ router.post('/auth/verify', tenantOtpVerifyIpLimit, tenantOtpVerifyChallengeLimi
       const lockedChallenge = await OtpSession.findOne({
         _id: otpId,
         phone: phoneNorm,
-        purpose: 'tenant_login',
+        purpose: { $in: ['credential_setup', 'password_reset'] },
         usedAt: null,
         expiresAt: { $gt: now },
         attempts: { $gte: TENANT_OTP_MAX_ATTEMPTS },
@@ -769,7 +801,7 @@ router.post('/auth/verify', tenantOtpVerifyIpLimit, tenantOtpVerifyChallengeLimi
       _id: challenge._id,
       phone: phoneNorm,
       codeHash: expectedHash,
-      purpose: 'tenant_login',
+      purpose: challenge.purpose,
       expiresAt: { $gt: now },
       usedAt: null,
       attempts: { $lt: TENANT_OTP_MAX_ATTEMPTS },
@@ -782,15 +814,80 @@ router.post('/auth/verify', tenantOtpVerifyIpLimit, tenantOtpVerifyChallengeLimi
       return res.status(400).json({ message: 'The verification code is invalid or expired. Request a new code.' });
     }
 
-    const token = jwt.sign(
-      { id: tenant._id.toString() },
-      getTenantJwtSecret(),
-      { expiresIn: '30d' }
-    );
-    return res.json({ token });
+    if (challenge.purpose === 'credential_setup') {
+      if (await TenantCredential.exists({ tenantId: tenant._id })) {
+        return res.status(409).json({ message: 'Tenant sign-in is already set up. Sign in with your username and password.' });
+      }
+      const setupToken = jwt.sign({ sub: String(tenant._id), scope: 'tenant_credential_setup' }, getTenantJwtSecret(), { expiresIn: '10m' });
+      return res.json({ requiresCredentialSetup: true, setupToken });
+    }
+    if (challenge.purpose === 'password_reset') {
+      const credential = await TenantCredential.findOne({ tenantId: tenant._id }).select('passwordVersion');
+      if (!credential) return res.status(409).json({ message: 'Set up tenant sign-in with mobile OTP before resetting a password.' });
+      const resetToken = jwt.sign({ sub: String(tenant._id), scope: 'tenant_password_reset', passwordVersion: credential.passwordVersion }, getTenantJwtSecret(), { expiresIn: '10m' });
+      return res.json({ requiresPasswordReset: true, resetToken });
+    }
+    return res.status(400).json({ message: 'Use username and password to sign in. Request an OTP only to set up or reset your password.' });
   } catch (error) {
     console.error('tenant OTP verification failed:', error?.message || error);
     return res.status(500).json({ message: 'Unable to verify the code.' });
+  }
+});
+
+router.post('/auth/login', tenantPasswordLoginIpLimit, async (req, res) => {
+  try {
+    const loginId = String(req.body?.loginId || req.body?.username || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!loginId || !password) return res.status(400).json({ message: 'Enter your username and password.' });
+    const credential = await TenantCredential.findOne({ loginId }).select('+password');
+    if (!credential || !(await bcrypt.compare(password, credential.password))) {
+      return res.status(401).json({ message: 'The username or password is incorrect.' });
+    }
+    const tenant = await Form.findById(credential.tenantId).select('_id');
+    if (!tenant) return res.status(401).json({ message: 'Tenant account was not found. Contact your property administrator.' });
+    const token = jwt.sign({ id: String(tenant._id) }, getTenantJwtSecret(), { expiresIn: '30d' });
+    return res.json({ token });
+  } catch (error) {
+    console.error('tenant password login failed:', error?.message || error);
+    return res.status(500).json({ message: 'Unable to sign in right now.' });
+  }
+});
+
+router.post('/auth/setup-credentials', async (req, res) => {
+  try {
+    const proof = jwt.verify(String(req.body?.setupToken || ''), getTenantJwtSecret());
+    const loginId = String(req.body?.loginId || req.body?.username || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (proof.scope !== 'tenant_credential_setup') return res.status(401).json({ message: 'The verified setup session is invalid. Request a new OTP.' });
+    if (!/^[a-z0-9][a-z0-9._@+-]{2,79}$/.test(loginId)) return res.status(400).json({ message: 'Use 3 to 80 characters for your username or email.' });
+    if (password.length < 8) return res.status(400).json({ message: 'Password must be at least 8 characters.' });
+    if (await TenantCredential.exists({ tenantId: proof.sub })) return res.status(409).json({ message: 'Tenant sign-in is already set up. Sign in with your username and password.' });
+    await TenantCredential.create({ tenantId: proof.sub, loginId, password: await bcrypt.hash(password, 12) });
+    return res.json({ ok: true, message: 'Tenant sign-in is set up. Sign in with your username and password.' });
+  } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ message: 'That username is already in use.' });
+    if (error?.name === 'TokenExpiredError' || error?.name === 'JsonWebTokenError') return res.status(401).json({ message: 'The verified setup session expired. Request a new OTP.' });
+    console.error('tenant credential setup failed:', error?.message || error);
+    return res.status(500).json({ message: 'Unable to set up tenant sign-in.' });
+  }
+});
+
+router.post('/auth/reset-password', async (req, res) => {
+  try {
+    const proof = jwt.verify(String(req.body?.resetToken || ''), getTenantJwtSecret());
+    const password = String(req.body?.password || '');
+    if (proof.scope !== 'tenant_password_reset') return res.status(401).json({ message: 'The verified reset session is invalid. Request a new OTP.' });
+    if (password.length < 8) return res.status(400).json({ message: 'Password must be at least 8 characters.' });
+    const credential = await TenantCredential.findOne({ tenantId: proof.sub }).select('+password');
+    if (!credential || credential.passwordVersion !== Number(proof.passwordVersion)) return res.status(401).json({ message: 'The reset session has already been used or expired. Request a new OTP.' });
+    credential.password = await bcrypt.hash(password, 12);
+    credential.passwordVersion += 1;
+    await credential.save();
+    return res.json({ ok: true, message: 'Password reset successfully. Sign in with your new password.' });
+  } catch (error) {
+    if (error?.name === 'TokenExpiredError' || error?.name === 'JsonWebTokenError') return res.status(401).json({ message: 'The verified reset session expired. Request a new OTP.' });
+    console.error('tenant password reset failed:', error?.message || error);
+    return res.status(500).json({ message: 'Unable to reset the tenant password.' });
   }
 });
 /* ME                                                                  */
@@ -1001,8 +1098,47 @@ router.post('/leave', authTenant, async (req, res) => {
 /* ------------------------------------------------------------------ */
 /* ANNOUNCEMENTS                                                       */
 /* ------------------------------------------------------------------ */
-router.get('/announcements', authTenant, async (_req, res) => {
-  res.json([]); // replace with real announcements
+router.get('/public/announcements', tenantNoticePreviewIpLimit, async (req, res) => {
+  try {
+    const loginId = String(req.query?.loginId || '').trim().toLowerCase();
+    if (loginId.length < 3 || loginId.length > 80) return res.json([]);
+
+    const credential = await TenantCredential.findOne({ loginId }).select('tenantId').lean();
+    if (!credential) return res.json([]);
+    const tenant = await Form.findById(credential.tenantId).select('organizationId').lean();
+    if (!tenant?.organizationId) return res.json([]);
+
+    const now = new Date();
+    const notices = await Notice.find({
+      organizationId: tenant.organizationId,
+      isPublished: true,
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+    })
+      .select('title message category priority publishedAt expiresAt createdAt')
+      .sort({ publishedAt: -1, createdAt: -1 })
+      .limit(20)
+      .lean();
+    return res.json(notices);
+  } catch (error) {
+    console.error('public tenant notice preview failed:', error?.message || error);
+    return res.status(500).json({ message: 'Unable to load property notices.' });
+  }
+});
+
+router.get('/announcements', authTenant, async (req, res) => {
+  try {
+    if (!req.tenant.organizationId) return res.json([]);
+    const now = new Date();
+    const notices = await Notice.find({
+      organizationId: req.tenant.organizationId,
+      isPublished: true,
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+    }).sort({ publishedAt: -1, createdAt: -1 }).lean();
+    return res.json(notices);
+  } catch (error) {
+    console.error('tenant notices load failed:', error?.message || error);
+    return res.status(500).json({ message: 'Unable to load property notices.' });
+  }
 });
 
 /* ------------------------------------------------------------------ */

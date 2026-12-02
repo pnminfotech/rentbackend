@@ -28,6 +28,7 @@ const LeaveRequest = require("../models/LeaveRequest");
 const LeaveNotification = require("../models/LeaveNotification");
 const Attendance = require("../models/Attendance");
 const Notification = require("../models/Notification");
+const Notice = require("../models/Notice");
 const Archive = require("../models/archiveSchema");
 const DuplicateForm = require("../models/DuplicateForm");
 const AuditLog = require("../models/AuditLog");
@@ -1820,6 +1821,68 @@ router.put("/app/profile", requireSystemAuth, requireRole("system_admin"), async
   } catch (error) {
     console.error("business profile update error:", error?.message || error);
     return res.status(500).json({ message: "Unable to update your business profile." });
+  }
+});
+
+router.get("/app/notices", requireSystemAuth, requireRole("system_admin"), async (req, res) => {
+  try {
+    if (!req.organizationId) return res.status(403).json({ message: "Organization required." });
+    const notices = await Notice.find({ organizationId: req.organizationId })
+      .sort({ publishedAt: -1, createdAt: -1 })
+      .lean();
+    return res.json(notices);
+  } catch (error) {
+    console.error("admin notices load failed:", error?.message || error);
+    return res.status(500).json({ message: "Unable to load notices." });
+  }
+});
+
+router.post("/app/notices", requireSystemAuth, requireRole("system_admin"), async (req, res) => {
+  try {
+    if (!req.organizationId) return res.status(403).json({ message: "Organization required." });
+    const title = String(req.body?.title || "").trim();
+    const message = String(req.body?.message || "").trim();
+    const category = String(req.body?.category || "general").trim();
+    const priority = String(req.body?.priority || "normal").trim();
+    const expiresAt = req.body?.expiresAt ? new Date(req.body.expiresAt) : null;
+    if (title.length < 3 || title.length > 120) return res.status(400).json({ message: "Notice title must be between 3 and 120 characters." });
+    if (message.length < 3 || message.length > 5000) return res.status(400).json({ message: "Notice message must be between 3 and 5000 characters." });
+    if (! ["general", "maintenance", "payment", "event", "urgent"].includes(category)) return res.status(400).json({ message: "Choose a valid notice category." });
+    if (!["normal", "important", "urgent"].includes(priority)) return res.status(400).json({ message: "Choose a valid priority." });
+    if (expiresAt && Number.isNaN(expiresAt.getTime())) return res.status(400).json({ message: "Enter a valid expiry date." });
+
+    const notice = await Notice.create({
+      organizationId: req.organizationId,
+      title,
+      message,
+      category,
+      priority,
+      expiresAt,
+      publishedAt: new Date(),
+      createdBy: req.systemUser._id,
+      createdByName: req.systemUser.name || "Property administrator",
+      isPublished: true,
+    });
+    return res.status(201).json(notice);
+  } catch (error) {
+    console.error("admin notice publish failed:", error?.message || error);
+    return res.status(500).json({ message: "Unable to publish the notice." });
+  }
+});
+
+router.delete("/app/notices/:id", requireSystemAuth, requireRole("system_admin"), async (req, res) => {
+  try {
+    const notice = await Notice.findOneAndUpdate(
+      { _id: req.params.id, organizationId: req.organizationId },
+      { $set: { isPublished: false } },
+      { new: true }
+    );
+    if (!notice) return res.status(404).json({ message: "Notice not found." });
+    return res.json({ ok: true, notice });
+  } catch (error) {
+    if (error?.name === "CastError") return res.status(404).json({ message: "Notice not found." });
+    console.error("admin notice archive failed:", error?.message || error);
+    return res.status(500).json({ message: "Unable to archive the notice." });
   }
 });
 
