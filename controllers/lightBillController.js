@@ -102,6 +102,8 @@ exports.createLightBill = async (req, res) => {
       ratePerUnit,
       billingMonth,
       amount,
+      paidAmount,
+      paymentHistory = [],
       salary,
       customLabel,
       status,
@@ -121,6 +123,17 @@ exports.createLightBill = async (req, res) => {
     const normalizedWingName = normalizeText(wingName);
     const normalizedFloorNo = normalizeText(floorNo);
     const numericAmount = Number(amount ?? salary ?? 0);
+    const normalizedPaymentHistory = Array.isArray(paymentHistory) ? paymentHistory.map((payment) => ({
+      amount: Number(payment.amount),
+      date: new Date(payment.date),
+      note: String(payment.note || ""),
+    })) : [];
+    const paymentHistoryTotal = normalizedPaymentHistory.reduce((sum, payment) => sum + payment.amount, 0);
+    const numericPaidAmount = paymentHistory.length
+      ? paymentHistoryTotal
+      : paidAmount === undefined
+      ? status === "paid" ? numericAmount : 0
+      : Number(paidAmount);
     const numericPreviousReading = previousReading === undefined || previousReading === "" ? null : Number(previousReading);
     const numericTotalReading = totalReading === undefined || totalReading === "" ? null : Number(totalReading);
     const numericConsumedUnits = consumedUnits === undefined || consumedUnits === "" ? null : Number(consumedUnits);
@@ -144,6 +157,12 @@ exports.createLightBill = async (req, res) => {
     const allowsZeroAmount = ["tenant_unit_meter", "room_meter_split", "room_meter_rate"].includes(normalizedBillingMode) && linkedToUnit;
     if (!Number.isFinite(numericAmount) || numericAmount < 0 || (!allowsZeroAmount && numericAmount <= 0)) {
       return res.status(400).json({ message: allowsZeroAmount ? "Bill amount cannot be negative" : "Bill amount must be greater than zero" });
+    }
+    if (!Number.isFinite(numericPaidAmount) || numericPaidAmount < 0 || numericPaidAmount > numericAmount) {
+      return res.status(400).json({ message: "Paid amount must be between 0 and the bill amount" });
+    }
+    if (normalizedPaymentHistory.some((payment) => !Number.isFinite(payment.amount) || payment.amount <= 0 || Number.isNaN(payment.date.getTime()))) {
+      return res.status(400).json({ message: "Each payment must have a positive amount and a valid date" });
     }
     if (numericPreviousReading !== null && (!Number.isFinite(numericPreviousReading) || numericPreviousReading < 0)) {
       return res.status(400).json({ message: "Previous reading must be zero or greater" });
@@ -248,9 +267,11 @@ exports.createLightBill = async (req, res) => {
       ratePerUnit: numericRatePerUnit,
       fixedCharge: 0,
       amount: numericAmount,
+      paidAmount: numericPaidAmount,
+      paymentHistory: normalizedPaymentHistory,
       salary,
       customLabel,
-      status,
+      status: numericAmount > 0 && numericPaidAmount >= numericAmount ? "paid" : numericPaidAmount > 0 ? "partial" : "pending",
       billingMonth: normalizedBillingMonth,
       date: billDate,
       createdByName: actorName(req),

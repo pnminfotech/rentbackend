@@ -24,6 +24,22 @@ const otherExpenseSchema = new mongoose.Schema({
     type: Number,
     required: true,
   },
+  paidAmount: { type: Number, min: 0 },
+  paymentHistory: [{
+    amount: { type: Number, required: true, min: 0 },
+    date: { type: Date, required: true },
+    note: { type: String, default: "" },
+  }],
+  paymentDetails: {
+    payeeName: { type: String, default: "", trim: true },
+    contactNumber: { type: String, default: "", trim: true },
+    upiId: { type: String, default: "", trim: true },
+    bankName: { type: String, default: "", trim: true },
+    accountName: { type: String, default: "", trim: true },
+    accountNumber: { type: String, default: "", trim: true },
+    ifscCode: { type: String, default: "", trim: true },
+    qrCodeData: { type: String, default: "" },
+  },
   expenses: {
     type: [String],
     required: true,
@@ -34,7 +50,7 @@ const otherExpenseSchema = new mongoose.Schema({
   },
    status: {
     type: String,
-    enum: ['paid', 'pending'],
+    enum: ['paid', 'partial', 'pending'],
     default: 'pending'
   },
   createdByName: { type: String, default: "" },

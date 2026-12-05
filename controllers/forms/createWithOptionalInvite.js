@@ -151,6 +151,21 @@ const {
   assignNextSrNoAndUpdateCounter,
 } = require("../formController");
 
+const normalizePropertyType = (value) => {
+  const normalized = String(value || "").trim().toLowerCase();
+  return normalized === "room" || normalized === "shop" ? normalized : "bed";
+};
+
+const tenantPropertyType = (tenant = {}) => {
+  const explicit = normalizePropertyType(tenant.propertyType);
+  if (explicit !== "bed") return explicit;
+  const legacyBedNo = String(tenant.bedNo || "").trim().toUpperCase();
+  return legacyBedNo === "ROOM-1" ? "room" : legacyBedNo === "SHOP-1" ? "shop" : "bed";
+};
+
+const normalizeSlotToken = (value) => String(value || "").trim().replace(/\s+/g, " ").toUpperCase();
+const escapeRegex = (value) => String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // Always assign SrNo on server using shared helper
 async function createFormWithSrNo(req, rest, session) {
   const payload = { ...rest };
@@ -185,10 +200,8 @@ function parseLeaveDate(value) {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-function isActiveBedTenant(tenant, category) {
-  const tenantCategory = String(tenant?.category || "").trim();
-  if (tenantCategory && category && tenantCategory !== category) return false;
-
+function isActiveTenant(tenant) {
+  if (tenant?.intakeStatus === "pending_tenant") return false;
   const leaveDate = parseLeaveDate(tenant?.leaveDate);
   if (!leaveDate) return true;
 
@@ -201,23 +214,47 @@ function isActiveBedTenant(tenant, category) {
 async function assertBedIsVacant(req, rest, excludeTenantId) {
   const roomId = String(rest?.roomId || "").trim();
   const roomNo = String(rest?.roomNo || "").trim();
-  const bedNo = String(rest?.bedNo || "").trim();
-  if ((!roomId && !roomNo) || !bedNo) return;
+  const propertyType = tenantPropertyType(rest);
+  const bedNo = propertyType === "room" ? "ROOM-1" : propertyType === "shop" ? "SHOP-1" : String(rest?.bedNo || "").trim();
+  if ((!roomId && !roomNo) || (propertyType === "bed" && !bedNo)) return;
 
-  const category = String(rest?.category || "").trim();
-  const roomFilter = roomId ? { roomId } : { roomNo };
-  const candidates = await Form.find(scopedQuery(req, {
-    ...roomFilter,
-    bedNo,
+  const category = normalizeSlotToken(rest?.category);
+  const wingName = normalizeSlotToken(rest?.wingName);
+  const floorNo = normalizeSlotToken(rest?.floorNo);
+  const roomToken = normalizeSlotToken(roomNo);
+  const query = {
+    intakeStatus: { $ne: "pending_tenant" },
     ...(excludeTenantId ? { _id: { $ne: excludeTenantId } } : {}),
+    $or: [
+      ...(roomId ? [{ roomId }] : []),
+      ...(roomToken ? [{ roomNo: { $regex: `^${escapeRegex(roomNo.trim())}$`, $options: "i" } }] : []),
+    ],
+  };
+  const candidates = await Form.find(scopedQuery(req, {
+    ...query,
   }))
-    .select("_id name category leaveDate")
+    .select("_id name propertyType roomId roomNo bedNo category wingName floorNo leaveDate intakeStatus")
     .lean();
-  const occupied = candidates.find((tenant) => isActiveBedTenant(tenant, category));
+  const occupied = candidates.find((tenant) => {
+    if (!isActiveTenant(tenant)) return false;
+    const sameRoomId = roomId && String(tenant.roomId || "") === roomId;
+    if (sameRoomId) {
+      if (tenantPropertyType(tenant) !== propertyType) return true;
+      return propertyType !== "bed" || normalizeSlotToken(tenant.bedNo) === normalizeSlotToken(bedNo);
+    }
+    if (tenantPropertyType(tenant) !== propertyType) return false;
+    const sameLocation = roomToken && normalizeSlotToken(tenant.roomNo) === roomToken &&
+      (!category || !tenant.category || normalizeSlotToken(tenant.category) === category) &&
+      (!wingName || !tenant.wingName || normalizeSlotToken(tenant.wingName) === wingName) &&
+      (!floorNo || !tenant.floorNo || normalizeSlotToken(tenant.floorNo) === floorNo);
+    if (!sameLocation) return false;
+    return propertyType !== "bed" || normalizeSlotToken(tenant.bedNo) === normalizeSlotToken(bedNo);
+  });
 
   if (occupied) {
+    const unitLabel = propertyType === "bed" ? `bed ${bedNo} in room ${roomNo}` : propertyType === "shop" ? `shop ${roomNo}` : `room ${roomNo}`;
     const e = new Error(
-      `Bed already occupied by "${occupied.name || "tenant"}": Room "${roomNo || roomId}", Bed "${bedNo}".`
+      `This ${unitLabel} is already occupied by "${occupied.name || "tenant"}".`
     );
     e.http = 409;
     throw e;

@@ -62,6 +62,19 @@ router.put('/:id', async (req, res) => {
         .map(normalizeText)
         .filter(Boolean);
     }
+    if (update.paymentDetails !== undefined) {
+      const details = update.paymentDetails || {};
+      update.paymentDetails = Object.fromEntries(
+        ["payeeName", "contactNumber", "upiId", "bankName", "accountName", "accountNumber", "ifscCode", "qrCodeData"]
+          .map((key) => [key, key === "qrCodeData" ? String(details[key] || "") : normalizeText(details[key])])
+      );
+      if (update.paymentDetails.contactNumber && !/^\d{10}$/.test(update.paymentDetails.contactNumber)) {
+        return res.status(400).json({ message: "Contact number must contain exactly 10 digits" });
+      }
+      if (update.paymentDetails.qrCodeData.length > 3 * 1024 * 1024) {
+        return res.status(400).json({ message: "Payment QR image is too large" });
+      }
+    }
     if (update.mainAmount !== undefined) {
       const amount = Number(update.mainAmount);
       if (!Number.isFinite(amount) || amount <= 0) {
@@ -69,6 +82,41 @@ router.put('/:id', async (req, res) => {
       }
       update.mainAmount = amount;
     }
+
+    if (update.paymentHistory !== undefined) {
+      if (!Array.isArray(update.paymentHistory)) {
+        return res.status(400).json({ message: "Payment history must be a list" });
+      }
+      const paymentHistory = update.paymentHistory.map((payment) => ({
+        amount: Number(payment?.amount),
+        date: payment?.date,
+        note: normalizeText(payment?.note),
+      }));
+      if (paymentHistory.some((payment) =>
+        !Number.isFinite(payment.amount) || payment.amount <= 0 || !payment.date || Number.isNaN(new Date(payment.date).getTime())
+      )) {
+        return res.status(400).json({ message: "Each payment must have a valid amount and date" });
+      }
+      update.paymentHistory = paymentHistory;
+      update.paidAmount = paymentHistory.reduce((sum, payment) => sum + payment.amount, 0);
+    }
+
+    const nextMainAmount = Number(update.mainAmount ?? current.mainAmount);
+    const legacyPaidAmount = String(current.status || "").toLowerCase() === "paid"
+      ? Number(current.mainAmount || 0)
+      : Number(current.paidAmount || 0);
+    const nextPaidAmount = update.paidAmount !== undefined
+      ? Number(update.paidAmount)
+      : update.status === "paid"
+        ? nextMainAmount
+        : update.status === "pending"
+          ? 0
+          : legacyPaidAmount;
+    if (!Number.isFinite(nextPaidAmount) || nextPaidAmount < 0 || nextPaidAmount > nextMainAmount) {
+      return res.status(400).json({ message: "Paid amount must be between 0 and the main amount" });
+    }
+    update.paidAmount = nextPaidAmount;
+    update.status = nextPaidAmount >= nextMainAmount ? "paid" : nextPaidAmount > 0 ? "partial" : "pending";
 
     const nextExpenses = update.expenses ?? current.expenses ?? [];
     const category = nextExpenses[0];
@@ -107,7 +155,7 @@ router.put('/:id', async (req, res) => {
       action: "update",
       before,
       after: otherExpense,
-      changes: diffRecords(before, otherExpense, ["roomNo", "propertyType", "buildingName", "scopeType", "scopeName", "mainAmount", "expenses", "date", "status"]),
+      changes: diffRecords(before, otherExpense, ["roomNo", "propertyType", "buildingName", "scopeType", "scopeName", "mainAmount", "paidAmount", "paymentHistory", "paymentDetails", "expenses", "date", "status"]),
     });
     res.json(otherExpense);
   } catch (err) {

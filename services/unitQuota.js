@@ -37,15 +37,16 @@ function unitCapacity(unit) {
   return 1;
 }
 
-async function getUnitUsage(organizationId) {
+async function getUnitUsage(organizationId, { includePlaceholders = true } = {}) {
+  const registeredUnitFilter = includePlaceholders ? {} : { isPlaceholder: { $ne: true } };
   const [bedResult, rooms, shops] = await Promise.all([
     Room.aggregate([
-      { $match: { organizationId, propertyType: "bed" } },
+      { $match: { organizationId, propertyType: "bed", ...registeredUnitFilter } },
       { $project: { count: { $size: { $ifNull: ["$beds", []] } } } },
       { $group: { _id: null, total: { $sum: "$count" } } },
     ]),
-    Room.countDocuments({ organizationId, propertyType: "room" }),
-    Room.countDocuments({ organizationId, propertyType: "shop" }),
+    Room.countDocuments({ organizationId, propertyType: "room", ...registeredUnitFilter }),
+    Room.countDocuments({ organizationId, propertyType: "shop", ...registeredUnitFilter }),
   ]);
 
   return {

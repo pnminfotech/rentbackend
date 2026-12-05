@@ -252,6 +252,35 @@ router.put('/:id', async (req, res) => {
     const current = await LightBillEntry.findOne(scopedQuery(req, { _id: req.params.id }));
     if (!current) return res.status(404).json({ message: 'Light Bill not found' });
     const before = current.toObject();
+    const nextAmount = Number(updatePayload.amount ?? updatePayload.salary ?? current.amount ?? current.salary ?? 0);
+    const paymentHistory = Array.isArray(updatePayload.paymentHistory)
+      ? updatePayload.paymentHistory.map((payment) => ({ amount: Number(payment.amount), date: new Date(payment.date), note: String(payment.note || "") }))
+      : Array.isArray(current.paymentHistory) && current.paymentHistory.length
+        ? current.paymentHistory.map((payment) => ({ amount: Number(payment.amount), date: new Date(payment.date), note: String(payment.note || "") }))
+        : [];
+    if (paymentHistory.some((payment) => !Number.isFinite(payment.amount) || payment.amount <= 0 || Number.isNaN(payment.date.getTime()))) {
+      return res.status(400).json({ message: "Each payment must have a positive amount and a valid date" });
+    }
+    const historyTotal = paymentHistory.reduce((sum, payment) => sum + payment.amount, 0);
+    const legacyPaidAmount = String(current.status || "").toLowerCase() === "paid"
+      ? Number(current.amount ?? current.salary ?? 0)
+      : Number(current.paidAmount || 0);
+    const nextPaidAmount = Array.isArray(updatePayload.paymentHistory)
+      ? historyTotal
+      : updatePayload.paidAmount !== undefined
+        ? Number(updatePayload.paidAmount)
+        : updatePayload.status === "paid"
+          ? nextAmount
+          : updatePayload.status === "pending"
+            ? 0
+            : legacyPaidAmount;
+    if (!Number.isFinite(nextAmount) || nextAmount < 0 || !Number.isFinite(nextPaidAmount) || nextPaidAmount < 0 || nextPaidAmount > nextAmount) {
+      return res.status(400).json({ message: "Paid amount must be between 0 and the bill amount" });
+    }
+    updatePayload.amount = nextAmount;
+    updatePayload.paidAmount = nextPaidAmount;
+    if (Array.isArray(updatePayload.paymentHistory)) updatePayload.paymentHistory = paymentHistory;
+    updatePayload.status = nextAmount > 0 && nextPaidAmount >= nextAmount ? "paid" : nextPaidAmount > 0 ? "partial" : "pending";
 
     const nextType = updatePayload.type || current.type;
     const nextBillPayer = updatePayload.billPayer || current.billPayer || "tenant";
@@ -320,7 +349,7 @@ router.put('/:id', async (req, res) => {
       action: "update",
       before,
       after: lightBill,
-      changes: diffRecords(before, lightBill, ["name", "billPayer", "billingMode", "isUnitLinked", "propertyType", "roomNo", "meterNo", "totalReading", "amount", "salary", "status", "billingMonth", "date"]),
+      changes: diffRecords(before, lightBill, ["name", "billPayer", "billingMode", "isUnitLinked", "propertyType", "roomNo", "meterNo", "totalReading", "amount", "paidAmount", "paymentHistory", "salary", "status", "billingMonth", "date"]),
     });
     res.json(lightBill);
   } catch (err) {
@@ -329,6 +358,41 @@ router.put('/:id', async (req, res) => {
 });
 
 // Delete
+router.delete('/:id/payments/:index', requireSystemSecurityPin, async (req, res) => {
+  try {
+    const lightBill = await LightBillEntry.findOne(scopedQuery(req, { _id: req.params.id }));
+    if (!lightBill) return res.status(404).json({ message: 'Light Bill not found' });
+    const before = lightBill.toObject();
+    const paymentHistory = Array.isArray(lightBill.paymentHistory) ? [...lightBill.paymentHistory] : [];
+    if (!paymentHistory.length && Number(lightBill.paidAmount || 0) > 0) {
+      paymentHistory.push({ amount: Number(lightBill.paidAmount), date: lightBill.date || new Date(), note: 'Previously recorded' });
+    }
+    const index = Number(req.params.index);
+    if (!Number.isInteger(index) || index < 0 || index >= paymentHistory.length) {
+      return res.status(404).json({ message: 'Payment record not found' });
+    }
+    paymentHistory.splice(index, 1);
+    lightBill.paymentHistory = paymentHistory;
+    lightBill.paidAmount = paymentHistory.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
+    lightBill.status = Number(lightBill.amount || lightBill.salary || 0) > 0 && lightBill.paidAmount >= Number(lightBill.amount || lightBill.salary || 0)
+      ? 'paid'
+      : lightBill.paidAmount > 0 ? 'partial' : 'pending';
+    await lightBill.save();
+    await writeAuditLog(req, {
+      entityType: 'lightBill',
+      entityId: lightBill._id,
+      action: 'update',
+      before,
+      after: lightBill,
+      changes: diffRecords(before, lightBill, ['paymentHistory', 'paidAmount', 'status']),
+      reason: 'Payment record removed',
+    });
+    res.json(lightBill);
+  } catch (err) {
+    res.status(err.status || 400).json({ message: err.message });
+  }
+});
+
 router.delete('/:id', requireSystemSecurityPin, async (req, res) => {
   try {
     const lightBill = await LightBillEntry.findOneAndDelete(scopedQuery(req, { _id: req.params.id }));

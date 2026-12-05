@@ -2071,7 +2071,9 @@ router.get("/app/bootstrap", requireSystemAuth, async (req, res) => {
     }
     const subscriptionStatus = subscription?.status || null;
     const subscriptionAccess = getSubscriptionReadOnlyAccess(req.organization, subscription);
-    const unitUsage = req.organization?.onboardingMode === "flexible" ? await getUnitUsage(req.organizationId) : null;
+    const unitUsage = req.organization?.onboardingMode === "flexible"
+      ? await getUnitUsage(req.organizationId, { includePlaceholders: false })
+      : null;
     const needsPropertySelection = req.systemUser.role === "system_admin" && req.organization?.onboardingMode === "flexible" && !(req.organization.selectedPropertyTypes || []).length && isSubscriptionUsable(req.organization, subscription);
     const needsUnitSetup =
       req.systemUser.role === "system_admin" &&
@@ -2189,7 +2191,9 @@ router.put("/onboarding/property-types", requireSystemAuth, requireRole("system_
     if (req.organization.onboardingMode !== "flexible") return res.status(400).json({ message: "Property types are managed by your existing unit allocation." });
     const types = req.body?.types;
     if (!Array.isArray(types) || !types.length || types.some((type) => !["bed", "room", "shop"].includes(type))) return res.status(400).json({ message: "Select at least one valid property type." });
-    const usage = await getUnitUsage(req.organizationId);
+    // Property type selection reflects registered units. Placeholder capacity
+    // is hidden from the Rooms screen and should not keep a type selected.
+    const usage = await getUnitUsage(req.organizationId, { includePlaceholders: false });
     const allocation = req.organization.unitAllocation || {};
     const required = [["bed", "beds"], ["room", "rooms"], ["shop", "shops"]].filter(([, key]) => usage[key] > 0 || Number(allocation[key] || 0) > 0).map(([type]) => type);
     if (required.some((type) => !types.includes(type))) return res.status(400).json({ message: "Property types with existing units or allocated capacity must remain selected." });

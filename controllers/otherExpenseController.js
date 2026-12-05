@@ -33,7 +33,7 @@ function monthRange(value) {
 // POST: Create new expense
 const createOtherExpense = async (req, res) => {
   try {
-    const { roomNo, propertyType, buildingName, scopeName, mainAmount, expenses, date, status } = req.body;
+    const { roomNo, propertyType, buildingName, scopeName, mainAmount, paidAmount, expenses, date, status, paymentDetails } = req.body;
     const normalizedExpenses = (Array.isArray(expenses) ? expenses : [expenses])
       .map(normalizeText)
       .filter(Boolean);
@@ -45,9 +45,28 @@ const createOtherExpense = async (req, res) => {
     const normalizedBuildingName = normalizedScopeName;
     const scopedRoomNo = normalizedScopeType === "hostel" ? "" : normalizedRoomNo;
     const numericAmount = Number(mainAmount);
+    const numericPaidAmount = paidAmount === undefined
+      ? status === "paid" ? numericAmount : 0
+      : Number(paidAmount);
 
     if (!category || !Number.isFinite(numericAmount) || numericAmount <= 0 || !date) {
       return res.status(400).json({ message: "category, amount and date are required" });
+    }
+    if (!Number.isFinite(numericPaidAmount) || numericPaidAmount < 0 || numericPaidAmount > numericAmount) {
+      return res.status(400).json({ message: "Paid amount must be between 0 and the main amount" });
+    }
+    const paymentHistory = numericPaidAmount > 0
+      ? [{ amount: numericPaidAmount, date, note: "Previously recorded" }]
+      : [];
+    const normalizedPaymentDetails = Object.fromEntries(
+      ["payeeName", "contactNumber", "upiId", "bankName", "accountName", "accountNumber", "ifscCode", "qrCodeData"]
+        .map((key) => [key, String(paymentDetails?.[key] || "").trim()])
+    );
+    if (normalizedPaymentDetails.contactNumber && !/^\d{10}$/.test(normalizedPaymentDetails.contactNumber)) {
+      return res.status(400).json({ message: "Contact number must contain exactly 10 digits" });
+    }
+    if (normalizedPaymentDetails.qrCodeData.length > 3 * 1024 * 1024) {
+      return res.status(400).json({ message: "Payment QR image is too large" });
     }
     if (normalizedScopeType === "hostel" && !normalizedScopeName) {
       return res.status(400).json({ message: "Select hostel/building name" });
@@ -72,9 +91,12 @@ const createOtherExpense = async (req, res) => {
       scopeType: normalizedScopeType,
       scopeName: normalizedScopeName,
       mainAmount: numericAmount,
+      paidAmount: numericPaidAmount,
+      paymentHistory,
+      paymentDetails: normalizedPaymentDetails,
       expenses: normalizedExpenses,
       date,
-      status,
+      status: numericAmount > 0 && numericPaidAmount >= numericAmount ? "paid" : numericPaidAmount > 0 ? "partial" : "pending",
       createdByName: actorName(req),
       updatedByName: actorName(req),
     }));
